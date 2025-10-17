@@ -1,0 +1,328 @@
+import pandas as pd
+import numpy as np
+import statsmodels.api as sm
+from scipy.optimize import minimize
+import matplotlib
+matplotlib.use('TkAgg')
+import matplotlib.pyplot as plt
+import matplotlib.dates as mdates
+
+plt.rcParams['font.family'] = ['Microsoft YaHei']####记住以后要一直使用这个
+plt.rcParams['axes.unicode_minus']=False
+# 1. Read the Excel file
+try:
+    df = pd.read_excel(r"C:\Users\cufet\Desktop\DGS2_2年期.xlsx", sheet_name="Daily")  # Adjust sheet_name if necessary
+except FileNotFoundError:
+    print("Error: Excel file not found. Please check the file path.")
+    # Exit or handle error
+
+# 2. Rename columns for clarity (adjust column names based on your file)
+df.columns = ['observation_date', 'Rate']  # 将 'DGS2' 改为 'Rate'
+
+df['Date'] = pd.to_datetime(df['observation_date'])
+df = df.set_index('Date').sort_index()
+
+# 4. Extract the rate time series
+rates = df['Rate'].ffill()
+
+
+# 5. Determine the time step h (assuming daily data, i.e., h=1/252 for business days or h=1/365 for calendar days)
+h = 1 / 252
+
+print(f"Data imported. Number of observations: {len(rates)}")
+print(df.head())
+
+# --- Step 2: Parameter Estimation (OLS) ---
+def ols_vasicek_estimation(rates, h):
+    # Prepare data for OLS
+    r_m = rates.iloc[:-1]
+    r_m_plus_1 = rates.iloc[1:]
+
+    X = sm.add_constant(r_m)  # Add intercept term
+
+    model = sm.OLS(r_m_plus_1.values, X).fit()
+
+    A = model.params.const
+    B = model.params.Rate  # 'Rate' is the default name for the independent variable
+    # Calculate residuals and their variance
+    residuals = model.resid
+    var_eps = np.var(residuals)
+
+    # Check for stability (B must be < 1)
+    if B >= 1:
+        # print("Warning: OLS coefficient B >= 1. Mean-reversion is not implied.")
+        return None, None, None
+
+    # Calculate Vasicek parameters
+    kappa = - (1 / h) * np.log(B)
+    theta = A / (1 - B)
+    sigma_sq = (2 * kappa * var_eps) / (1 - B ** 2)
+    sigma = np.sqrt(sigma_sq)
+
+    return kappa, theta, sigma
+
+
+def mle_vasicek_estimation(rates, h):
+    """
+    Maximum Likelihood Estimation for Vasicek model
+    """
+
+    def neg_log_likelihood(params):
+        kappa, theta, sigma = params
+        n = len(rates) - 1
+
+        # Vasicek discrete form parameters
+        alpha = np.exp(-kappa * h)
+        beta = theta * (1 - alpha)
+        variance = (sigma ** 2) * (1 - np.exp(-2 * kappa * h)) / (2 * kappa)
+
+        if variance <= 0 or kappa <= 0 or sigma <= 0:
+            return 1e10
+
+        log_likelihood = 0
+        for i in range(1, len(rates)):
+            r_t = rates.iloc[i]
+            r_t_minus_1 = rates.iloc[i - 1]
+            mean = beta + alpha * r_t_minus_1
+            log_likelihood += -0.5 * np.log(2 * np.pi * variance) - 0.5 * ((r_t - mean) ** 2) / variance
+
+        return -log_likelihood
+
+    # Initial guesses from OLS for better convergence
+    kappa_ols, theta_ols, sigma_ols = ols_vasicek_estimation(rates, h)
+    if kappa_ols is None:
+        kappa_ols, theta_ols, sigma_ols = 0.1,np.mean(rates),np.std(rates) * np.sqrt(252)
+    else:
+        initial_guess = [kappa_ols, theta_ols, sigma_ols]
+
+    # Constraints: kappa > 0, sigma > 0
+    bounds = [(1e-6, None), (None, None), (1e-6, None)]
+
+    try:
+        result = minimize(neg_log_likelihood, initial_guess, bounds=bounds, method='L-BFGS-B')
+        if result.success:
+            kappa_mle, theta_mle, sigma_mle = result.x
+            return kappa_mle, theta_mle, sigma_mle
+        else:
+            print("MLE optimization failed, using OLS estimates")
+            return ols_vasicek_estimation(rates, h)
+    except:
+        print("MLE estimation failed, using OLS estimates")
+        return ols_vasicek_estimation(rates, h)
+
+
+# --- Step 3: Rolling Window Forecasting ---
+def rolling_forecast_comparison(rates, h, window_size=504):
+    forecasts = {
+        'Actual': [],
+        'Vasicek_Exact_OLS': [],
+        'Vasicek_Exact_MLE': [],
+        'Random_Walk': [],
+        'MA_5_Day': []
+    }
+
+    start_index = window_size
+
+    for i in range(start_index, len(rates) - 1):
+        # 1. Define the estimation window and next day
+        window_rates = rates.iloc[i - window_size: i]
+        r_current = window_rates.iloc[-1]
+        r_actual_next = rates.iloc[i]
+
+        # 2. Vasicek Forecast (using OLS for simplicity, MLE is more complex)
+        kappa, theta, sigma = ols_vasicek_estimation(window_rates, h)
+
+        if kappa and sigma:
+            ##判断对利率预测的好坏加随机性是很愚蠢的行为
+            # deterministic_part = theta + (r_current - theta) * np.exp(-kappa * h) +np.random.standard_normal()*sigma*np.sqrt((1-np.exp(-2*kappa*h))/2*kappa)
+            deterministic_part = theta + (r_current - theta) * np.exp(-kappa * h)
+            forecasts['Vasicek_Exact_OLS'].append(deterministic_part)
+        else:
+            # Fallback if OLS fails
+            forecasts['Vasicek_Exact_OLS'].append(np.nan)
+        try:
+            kappa_mle, theta_mle, sigma_mle = mle_vasicek_estimation(window_rates, h)
+            if kappa_mle and sigma_mle:
+                deterministic_part_mle = theta_mle + (r_current - theta_mle) * np.exp(-kappa_mle * h)
+                forecasts['Vasicek_Exact_MLE'].append(deterministic_part_mle)
+            else:
+                forecasts['Vasicek_Exact_MLE'].append(np.nan)
+        except:
+            forecasts['Vasicek_Exact_MLE'].append(np.nan)
+
+        # 3. Random Walk Forecast
+        # r_current_random = r_current + np.random.standard_normal()
+        forecasts['Random_Walk'].append(r_current)
+
+        # 4. 5-Day Mean Forecast
+        ma_5_forecast = window_rates.iloc[-5:].mean()
+        forecasts['MA_5_Day'].append(ma_5_forecast)
+
+        # 5. Record Actual
+        forecasts['Actual'].append(r_actual_next)
+
+    # Convert to DataFrame
+    forecast_df = pd.DataFrame(forecasts, index=rates.index[start_index: len(rates) - 1])
+
+    # --- Calculate Accuracy (RMSE) ---
+    def calculate_rmse(df, model_col):
+        errors = df['Actual'] - df[model_col]
+        return np.mean(errors ** 2)
+
+    rmse_vasicek_ols = calculate_rmse(forecast_df.dropna(), 'Vasicek_Exact_OLS')
+    rmse_vasicek_mle = calculate_rmse(forecast_df.dropna(), 'Vasicek_Exact_MLE')
+    rmse_rw = calculate_rmse(forecast_df, 'Random_Walk')
+    rmse_ma5 = calculate_rmse(forecast_df, 'MA_5_Day')
+
+    mse_results = {
+        'Vasicek_OLS': rmse_vasicek_ols,
+        'Vasicek_MLE': rmse_vasicek_mle,
+        'Random_Walk': rmse_rw,
+        'MA_5_Day': rmse_ma5
+    }
+
+    return forecast_df,mse_results
+#
+# def plot_forecasts_and_mse(forecast_df, mse_results, title="2-Year US Treasury Yield Forecast Comparison"):
+#     # 设置绘图配置 - 严格使用您提供的颜色和线型
+#     strategy_config = {
+#         'Actual': {'color': 'red', 'label': 'Actual Yield', 'linestyle': '-'},
+#         'Vasicek_OLS': {'color': 'green', 'label': f'Vasicek (OLS) | MSE: {mse_results["Vasicek_OLS"]:.4e}',
+#                         'linestyle': '--'},
+#         'Vasicek_MLE': {'color': 'blue', 'label': f'Vasicek (MLE) | MSE: {mse_results["Vasicek_MLE"]:.4e}',
+#                         'linestyle': '-.'},
+#         'Random_Walk': {'color': 'orange', 'label': f'Random Walk | MSE: {mse_results["Random_Walk"]:.4e}',
+#                         'linestyle': ':'},
+#         'MA_5_Day': {'color': 'purple', 'label': f'5-Day MA | MSE: {mse_results["MA_5_Day"]:.4e}', 'linestyle': '-'}
+#     }
+#
+#     # 设置每600个数据画一张图
+#     chunk_size = 200
+#     total_points = len(forecast_df)
+#
+#     for i in range(0, total_points, chunk_size):
+#         # 获取当前块的数据
+#         end_idx = min(i + chunk_size, total_points)
+#         plot_df = forecast_df.iloc[i:end_idx].copy()
+#
+#         plt.style.use('seaborn-v0_8-whitegrid')
+#         fig, ax = plt.subplots(figsize=(14, 7))
+#         ax.grid(False)  # 添加这行来关闭网格线
+#
+#         # 使用配置字典绘图 - 严格遵循您的配置
+#         # 1. 真实利率
+#         config = strategy_config['Actual']
+#         ax.plot(plot_df.index, plot_df['Actual'],
+#                 label=config['label'],
+#                 color=config['color'],
+#                 linestyle=config['linestyle'],
+#                 linewidth=2.5)
+#
+#         # 2. 预测利率 (Vasicek OLS)
+#         config = strategy_config['Vasicek_OLS']
+#         ax.plot(plot_df.index, plot_df['Vasicek_Exact_OLS'],
+#                 label=config['label'],
+#                 color=config['color'],
+#                 linestyle=config['linestyle'],
+#                 linewidth=2.0)
+#
+#         # 3. 预测利率 (Vasicek MLE)
+#         config = strategy_config['Vasicek_MLE']
+#         ax.plot(plot_df.index, plot_df['Vasicek_Exact_MLE'],
+#                 label=config['label'],
+#                 color=config['color'],
+#                 linestyle=config['linestyle'],
+#                 linewidth=2.0)
+#
+#         # 4. 随机游走
+#         config = strategy_config['Random_Walk']
+#         ax.plot(plot_df.index, plot_df['Random_Walk'],
+#                 label=config['label'],
+#                 color=config['color'],
+#                 linestyle=config['linestyle'],
+#                 linewidth=2.0)
+#
+#         # 5. 5日移动平均
+#         config = strategy_config['MA_5_Day']
+#         ax.plot(plot_df.index, plot_df['MA_5_Day'],
+#                 label=config['label'],
+#                 color=config['color'],
+#                 linestyle=config['linestyle'],
+#                 linewidth=2.0)
+#
+#         # 标题和标签
+#         current_title = f"{title} "
+#         ax.set_title(current_title, fontsize=16, fontweight='bold')
+#         ax.set_xlabel("Date", fontsize=12)
+#         ax.set_ylabel("2-Year Treasury Yield (%)", fontsize=12)
+#
+#         # 格式化x轴日期
+#         ax.xaxis.set_major_formatter(mdates.DateFormatter('%Y-%m'))
+#         ax.tick_params(axis='x', rotation=45)
+#
+#         # 图例
+#         ax.legend(loc='best', fontsize=10, frameon=True, shadow=True, fancybox=True)
+#
+#         plt.tight_layout()
+#         plt.show()
+
+
+
+if __name__ == "__main__":
+    print("Starting Vasicek model estimation and forecasting...")
+
+    # Perform rolling forecast comparison
+    forecast_df, mse_results = rolling_forecast_comparison(rates, h, window_size=504)
+
+    # Plot results
+    # plot_forecasts_and_mse(forecast_df, mse_results)
+
+    # --- 新增：将预测结果输出到Excel ---
+    try:
+        # 创建输出文件名（基于输入文件名）
+        input_file_path = r"C:\Users\cufet\Desktop\DGS2_2年期.xlsx"
+        output_file_path = input_file_path.replace('.xlsx', '_预测结果.xlsx')
+
+        # 创建Excel写入器
+        with pd.ExcelWriter(output_file_path, engine='openpyxl') as writer:
+            # 1. 写入预测结果数据
+            forecast_df.to_excel(writer, sheet_name='预测结果', index=True)
+
+            # 2. 创建MSE结果DataFrame并写入
+            mse_summary = pd.DataFrame({
+                '模型': list(mse_results.keys()),
+                'MSE值': list(mse_results.values())
+            })
+            mse_summary.to_excel(writer, sheet_name='MSE统计', index=False)
+
+            # 3. 创建预测误差统计DataFrame
+            error_stats = pd.DataFrame({
+                '模型': ['Vasicek_OLS', 'Vasicek_MLE', 'Random_Walk', 'MA_5_Day'],
+                '平均绝对误差(MAE)': [
+                    np.mean(np.abs(forecast_df['Actual'] - forecast_df['Vasicek_Exact_OLS'].dropna())),
+                    np.mean(np.abs(forecast_df['Actual'] - forecast_df['Vasicek_Exact_MLE'].dropna())),
+                    np.mean(np.abs(forecast_df['Actual'] - forecast_df['Random_Walk'])),
+                    np.mean(np.abs(forecast_df['Actual'] - forecast_df['MA_5_Day']))
+                ],
+                '均方根误差(RMSE)': [
+                    np.sqrt(mse_results['Vasicek_OLS']),
+                    np.sqrt(mse_results['Vasicek_MLE']),
+                    np.sqrt(mse_results['Random_Walk']),
+                    np.sqrt(mse_results['MA_5_Day'])
+                ]
+            })
+            error_stats.to_excel(writer, sheet_name='误差统计', index=False)
+
+        print(f"\n预测结果已成功导出到: {output_file_path}")
+
+    except Exception as e:
+        print(f"导出到Excel时出现错误: {e}")
+        # 如果导出失败，尝试简单的CSV导出作为备选
+        try:
+            csv_path = input_file_path.replace('.xlsx', '_预测结果.csv')
+            forecast_df.to_csv(csv_path, index=True)
+            print(f"预测结果已导出到CSV: {csv_path}")
+        except Exception as e2:
+            print(f"CSV导出也失败: {e2}")
+
+    print("\nAnalysis completed!")
